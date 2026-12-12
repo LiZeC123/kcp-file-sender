@@ -30,8 +30,7 @@ const (
 	cmdIdleTimeout    = 15 * time.Minute
 	writeFrameTimeout = 2 * time.Minute
 
-	shutdownTimeout = 30 * time.Second
-	shutdownGrace   = 1 * time.Second
+	shutdownGrace   = 2 * time.Second
 )
 
 // Config 是服务端配置。大部分参数在代码里写死，这里只保留真正需要外部决定的。
@@ -123,11 +122,9 @@ func (s *Server) Serve() error {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
+		s.wg.Go(func() {
 			s.serve(conn)
-		}()
+		})
 	}
 }
 
