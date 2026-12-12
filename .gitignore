@@ -35,3 +35,10 @@ go.work.sum
 
 # Build file
 kcp-file-sender
+kfs
+
+# 本项目运行时产物
+.cache/
+kfs.log
+*.kfs-part
+.kfs-state/
