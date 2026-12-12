@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -258,5 +259,169 @@ func TestE2EWrongToken(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 20*time.Second {
 		t.Fatalf("失败耗时过长: %v", elapsed)
+	}
+}
+
+type scriptedAsker struct {
+	answers []string
+	pos     int
+}
+
+func (s *scriptedAsker) Ask(string) (string, error) {
+	if s.pos >= len(s.answers) {
+		return "", nil
+	}
+	a := s.answers[s.pos]
+	s.pos++
+	return a, nil
+}
+
+func TestE2EWgetRename(t *testing.T) {
+	env := startServer(t)
+
+	payload := bytes.Repeat([]byte("rename-me"), 2_000)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="orig.bin"`)
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	c := dial(t, env)
+	c.SetAsker(&scriptedAsker{answers: []string{"custom.bin", ""}})
+
+	if err := c.Wget(upstream.URL + "/f"); err != nil {
+		t.Fatalf("Wget: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(env.out, "custom.bin"))
+	if err != nil {
+		t.Fatalf("本地应保存为 custom.bin: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("内容不一致: %d vs %d", len(got), len(payload))
+	}
+	if _, err := os.Stat(filepath.Join(env.out, "orig.bin")); !os.IsNotExist(err) {
+		t.Fatal("不应出现原名文件")
+	}
+
+	jobs, err := c.Jobs()
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("任务列表异常: %v %+v", err, jobs)
+	}
+	if jobs[0].Name != "custom.bin" {
+		t.Fatalf("服务端文件名 = %q", jobs[0].Name)
+	}
+}
+
+func TestE2EWgetBackground(t *testing.T) {
+	env := startServer(t)
+
+	payload := bytes.Repeat([]byte("bg"), 2_000)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="bg.bin"`)
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	c := dial(t, env)
+	c.SetAsker(&scriptedAsker{answers: []string{"", "n"}})
+
+	if err := c.Wget(upstream.URL + "/bg"); err != nil {
+		t.Fatalf("Wget: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(env.out, "bg.bin")); !os.IsNotExist(err) {
+		t.Fatal("选择 n 后不应立即传输到本地")
+	}
+
+	jobs, err := c.Jobs()
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("任务列表异常: %v %+v", err, jobs)
+	}
+	id := jobs[0].ID
+
+	close(release)
+	if err := c.WgetJob(id); err != nil {
+		t.Fatalf("WgetJob: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(env.out, "bg.bin"))
+	if err != nil {
+		t.Fatalf("读取下载结果: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("内容不一致: %d vs %d", len(got), len(payload))
+	}
+}
+
+func TestE2EWgetRenameWhileRunning(t *testing.T) {
+	env := startServer(t)
+
+	payload := bytes.Repeat([]byte("slow"), 4_000)
+	release := make(chan struct{})
+	var once sync.Once
+	releaseFn := func() { once.Do(func() { close(release) }) }
+	defer releaseFn()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="slow-orig.bin"`)
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release
+		_, _ = w.Write(payload)
+	}))
+	defer upstream.Close()
+
+	c := dial(t, env)
+	c.SetAsker(&scriptedAsker{answers: []string{"slow-new.bin", ""}})
+
+	// 抓取被上游阻塞，改名请求走「先登记、落盘后生效」的路径。
+	go func() {
+		time.Sleep(2 * time.Second)
+		releaseFn()
+	}()
+
+	if err := c.Wget(upstream.URL + "/s"); err != nil {
+		t.Fatalf("Wget: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(env.out, "slow-new.bin"))
+	if err != nil {
+		t.Fatalf("本地应保存为 slow-new.bin: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("内容不一致: %d vs %d", len(got), len(payload))
+	}
+	if _, err := os.Stat(filepath.Join(env.out, "slow-orig.bin")); !os.IsNotExist(err) {
+		t.Fatal("不应出现原名文件")
+	}
+
+	jobs, err := c.Jobs()
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("任务列表异常: %v %+v", err, jobs)
+	}
+	if jobs[0].Name != "slow-new.bin" {
+		t.Fatalf("服务端文件名 = %q", jobs[0].Name)
+	}
+	if jobs[0].RenameErr != "" {
+		t.Fatalf("不应有改名错误: %s", jobs[0].RenameErr)
 	}
 }

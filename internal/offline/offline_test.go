@@ -237,3 +237,173 @@ func waitJob(t *testing.T, m *Manager, id string) protocol.Job {
 	t.Fatalf("任务 %s 超时未完成", id)
 	return protocol.Job{}
 }
+
+func TestRenameWhileRunningAppliesOnDone(t *testing.T) {
+	payload := []byte(strings.Repeat("x", 4096))
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="orig.bin"`)
+		w.WriteHeader(http.StatusOK)
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-release
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	m := New(root, testLogger(t), true)
+	defer m.Shutdown()
+
+	job, err := m.Submit(srv.URL + "/x")
+	if err != nil {
+		t.Fatalf("Submit: %v", err)
+	}
+
+	job = waitForName(t, m, job.ID)
+	if job.Name != "orig.bin" {
+		t.Fatalf("name = %q", job.Name)
+	}
+
+	updated, err := m.Rename(job.ID, "custom.bin")
+	if err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if updated.WantName != "custom.bin" {
+		t.Fatalf("want_name = %q", updated.WantName)
+	}
+
+	close(release)
+	final := waitJob(t, m, job.ID)
+	if final.Status != protocol.JobDone {
+		t.Fatalf("status = %q, err=%s", final.Status, final.Err)
+	}
+	if final.Name != "custom.bin" {
+		t.Fatalf("最终文件名 = %q", final.Name)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, filepath.FromSlash(final.Rel))); statErr != nil {
+		t.Fatalf("新文件不存在: %v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, DirName, job.ID, "orig.bin")); !os.IsNotExist(statErr) {
+		t.Fatal("原名文件不应存在")
+	}
+}
+
+func TestRenameAfterDone(t *testing.T) {
+	payload := []byte("hello")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="a.bin"`)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	m := New(root, testLogger(t), true)
+	defer m.Shutdown()
+
+	job, err := m.Submit(srv.URL + "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitJob(t, m, job.ID)
+	if final.Status != protocol.JobDone {
+		t.Fatalf("status = %q", final.Status)
+	}
+
+	updated, err := m.Rename(final.ID, "b.bin")
+	if err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if updated.Name != "b.bin" || updated.Rel == final.Rel {
+		t.Fatalf("改名未生效: %+v", updated)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(updated.Rel))); err != nil {
+		t.Fatalf("新文件不存在: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(final.Rel))); !os.IsNotExist(err) {
+		t.Fatal("旧文件不应存在")
+	}
+}
+
+func TestRenameConflictKeepsOriginal(t *testing.T) {
+	payload := []byte("hello")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.Header().Set("Content-Disposition", `attachment; filename="a.bin"`)
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	m := New(root, testLogger(t), true)
+	defer m.Shutdown()
+
+	job, err := m.Submit(srv.URL + "/a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	final := waitJob(t, m, job.ID)
+
+	jobDir := filepath.Dir(filepath.Join(root, filepath.FromSlash(final.Rel)))
+	if err := os.WriteFile(filepath.Join(jobDir, "taken.bin"), []byte("other"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := m.Rename(final.ID, "taken.bin"); !errors.Is(err, ErrNameConflict) {
+		t.Fatalf("期望 ErrNameConflict，实际 %v", err)
+	}
+
+	got, err := m.Get(final.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != final.Name {
+		t.Fatalf("冲突后应保留原名 %q，实际 %q", final.Name, got.Name)
+	}
+	if got.RenameErr == "" {
+		t.Fatal("应当记录 rename_err")
+	}
+	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(final.Rel))); err != nil {
+		t.Fatalf("原文件必须保留: %v", err)
+	}
+}
+
+func TestRenameInvalidName(t *testing.T) {
+	m := New(t.TempDir(), testLogger(t), true)
+	defer m.Shutdown()
+
+	// 任务不需要真实存在，校验发生在查表之前。
+	for _, name := range []string{"", "   ", "../x", "a/b", `a\b`, ".", "..", "x.kfs-part", strings.Repeat("a", 201)} {
+		if _, err := m.Rename("any", name); !errors.Is(err, ErrInvalidName) {
+			t.Fatalf("Rename(%q) 期望 ErrInvalidName，实际 %v", name, err)
+		}
+	}
+}
+
+func waitForName(t *testing.T, m *Manager, id string) protocol.Job {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		j, err := m.Get(id)
+		if err != nil {
+			t.Fatalf("Get: %v", err)
+		}
+		if j.Name != "" {
+			return j
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("等待文件名超时")
+	return protocol.Job{}
+}

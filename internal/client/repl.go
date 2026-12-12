@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -41,6 +42,7 @@ func (c *Client) Run() {
 	}()
 
 	reader := bufio.NewReader(os.Stdin)
+	c.SetAsker(stdinAsker{r: reader})
 	for {
 		fmt.Print("kfs> ")
 		line, err := reader.ReadString('\n')
@@ -228,9 +230,10 @@ func (c *Client) cmdJobs() {
 			jobProgress(j),
 			jobName(j),
 			ago(j.CreatedAt),
+			jobNote(j),
 		})
 	}
-	ui.Table([]string{"ID", "状态", "进度", "名称", "创建"}, rows)
+	ui.Table([]string{"ID", "状态", "进度", "名称", "创建", "备注"}, rows)
 }
 
 func (c *Client) cmdShutdown(reader *bufio.Reader) {
@@ -263,6 +266,17 @@ func jobProgress(j protocol.Job) string {
 		return ui.HumanSize(j.Done)
 	default:
 		return "-"
+	}
+}
+
+func jobNote(j protocol.Job) string {
+	switch {
+	case j.RenameErr != "":
+		return "改名失败"
+	case j.WantName != "" && j.WantName != j.Name:
+		return "将改名为 " + j.WantName
+	default:
+		return ""
 	}
 }
 
@@ -300,7 +314,7 @@ func printHelp() {
 	fmt.Print(`可用命令:
   ls [path]      列出目录（递归，仅显示达到服务端最小大小的文件），结果带序号
   get <序号>     下载上一次 ls 的结果，支持 1-4 / 1-4 7 / all
-  wget <url>     提交离线下载：服务端抓取 → 显示进度 → 完成后自动传输
+  wget <url>     提交离线下载：服务端抓取，可改名，可选是否自动传输
   wget           列出全部离线任务
   wget <id>      继续/重试/重新传输某个任务
   shutdown       关闭服务端（需二次确认）
@@ -315,6 +329,24 @@ func printHelp() {
 说明:
   - 文件按 basename 保存到 -out 目录，不保留目录层级
   - 中断的下载会留下 <文件名>.kfs-part，重新执行同样的 get 可续传
-  - 提示符下停留超过 5 分钟连接会被服务端回收，需要重新启动客户端
+  - 提示符下停留超过 15 分钟连接会被服务端回收，需要重新启动客户端
+  - wget 提交后会询问是否改名、是否在完成后自动传输，直接回车表示默认
 `)
+}
+
+// stdinAsker 从标准输入读取回答。EOF 视为空回答，保持默认行为。
+type stdinAsker struct {
+	r *bufio.Reader
+}
+
+func (a stdinAsker) Ask(prompt string) (string, error) {
+	fmt.Print(prompt)
+	line, err := a.r.ReadString('\n')
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }

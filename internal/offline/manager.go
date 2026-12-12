@@ -9,11 +9,15 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/LiZeC123/kcp-file-sender/internal/logx"
 	"github.com/LiZeC123/kcp-file-sender/internal/protocol"
+	"github.com/LiZeC123/kcp-file-sender/internal/vault"
 )
 
 const (
@@ -43,6 +47,10 @@ var (
 	ErrJobLimit = errors.New("离线下载队列已满")
 	// ErrJobNotFound 表示任务不存在。
 	ErrJobNotFound = errors.New("任务不存在")
+	// ErrInvalidName 表示用户指定的文件名不合法。
+	ErrInvalidName = errors.New("文件名不合法")
+	// ErrNameConflict 表示目标名称已存在。
+	ErrNameConflict = errors.New("目标名称已存在")
 )
 
 // job 是任务的内部表示；对外只暴露内嵌的 protocol.Job。
@@ -203,6 +211,7 @@ func (m *Manager) Retry(id string) (protocol.Job, error) {
 	}
 	j.Status = protocol.JobQueued
 	j.Err = ""
+	j.RenameErr = ""
 	j.StartedAt = 0
 	j.FinishedAt = 0
 	snap := j.Job
@@ -315,6 +324,8 @@ func (m *Manager) run(j *job) {
 
 func (m *Manager) markDone(j *job, size int64, sha string) {
 	m.mu.Lock()
+	// 改名与落 done 在同一把锁内完成，避免「改名请求刚好卡在中间」导致更新丢失。
+	m.finalizeNameLocked(j)
 	j.Status = protocol.JobDone
 	j.Done = size
 	j.Total = size
@@ -364,6 +375,117 @@ func (m *Manager) dropOrderLocked(id string) {
 			return
 		}
 	}
+}
+
+// Rename 登记一个目标文件名。
+//
+// 任务还在下载时只记录 WantName，等文件落盘后由 finalizeNameLocked 执行一次改名；
+// 任务已完成时立即改名。目标名已存在时返回 ErrNameConflict，原文件保持不变。
+func (m *Manager) Rename(id, want string) (protocol.Job, error) {
+	clean, err := validateClientName(want)
+	if err != nil {
+		return protocol.Job{}, err
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	j, ok := m.jobs[id]
+	if !ok {
+		return protocol.Job{}, ErrJobNotFound
+	}
+
+	if j.Status == protocol.JobDone {
+		from := j.Name
+		if rerr := m.renameLocked(j, clean); rerr != nil {
+			j.RenameErr = rerr.Error()
+			m.log.Warnf("JOB_RENAME id=%s %q -> %q 失败: %v", j.ID, from, clean, rerr)
+			return j.Job, rerr
+		}
+		j.RenameErr = ""
+		m.log.Infof("JOB_RENAME id=%s %q -> %q", j.ID, from, clean)
+		return j.Job, nil
+	}
+
+	j.WantName = clean
+	j.RenameErr = ""
+	m.log.Infof("JOB_RENAME id=%s 目标名=%q（任务未完成，落盘后生效）", j.ID, clean)
+	return j.Job, nil
+}
+
+// renameLocked 在任务目录内把当前文件改成 want。调用方必须持有 m.mu。
+func (m *Manager) renameLocked(j *job, want string) error {
+	if want == "" || want == j.Name {
+		j.WantName = want
+		return nil
+	}
+	if j.Rel == "" {
+		return fmt.Errorf("%w: 任务还没有文件名", ErrInvalidName)
+	}
+
+	oldAbs := m.absPath(j.Rel)
+	newRel := path.Join(DirName, j.ID, want)
+	newAbs := m.absPath(newRel)
+
+	if info, err := os.Stat(newAbs); err == nil {
+		oldInfo, oldErr := os.Stat(oldAbs)
+		// 大小写不敏感的文件系统上，新旧名可能指向同一个文件。
+		if oldErr != nil || !os.SameFile(info, oldInfo) {
+			return fmt.Errorf("%w: %s", ErrNameConflict, want)
+		}
+	}
+	if err := os.Rename(oldAbs, newAbs); err != nil {
+		return fmt.Errorf("重命名失败: %w", err)
+	}
+
+	j.Name = want
+	j.Rel = newRel
+	j.WantName = want
+	return nil
+}
+
+// finalizeNameLocked 在文件落盘后应用用户指定的名字。调用方必须持有 m.mu。
+func (m *Manager) finalizeNameLocked(j *job) {
+	if j.WantName == "" || j.WantName == j.Name {
+		return
+	}
+	from := j.Name
+	if err := m.renameLocked(j, j.WantName); err != nil {
+		j.RenameErr = err.Error()
+		m.log.Warnf("JOB_RENAME id=%s %q -> %q 失败: %v", j.ID, from, j.WantName, err)
+		return
+	}
+	m.log.Infof("JOB_RENAME id=%s %q -> %q", j.ID, from, j.WantName)
+}
+
+// validateClientName 校验用户输入的文件名。这里直接报错而不是静默清洗，
+// 避免用户输入 a/b 却得到一个叫 b 的文件。
+func validateClientName(name string) (string, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return "", fmt.Errorf("%w: 名称为空", ErrInvalidName)
+	}
+	if len(name) > maxNameBytes {
+		return "", fmt.Errorf("%w: 名称超过 %d 字节", ErrInvalidName, maxNameBytes)
+	}
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("%w: 含 NUL 字符", ErrInvalidName)
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return "", fmt.Errorf("%w: 不能包含路径分隔符", ErrInvalidName)
+	}
+	if name == "." || name == ".." {
+		return "", fmt.Errorf("%w: 非法名称", ErrInvalidName)
+	}
+	if strings.HasSuffix(name, vault.PartSuffix) {
+		return "", fmt.Errorf("%w: 不能使用 %s 后缀", ErrInvalidName, vault.PartSuffix)
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: 含控制字符", ErrInvalidName)
+		}
+	}
+	return name, nil
 }
 
 func newID() string {

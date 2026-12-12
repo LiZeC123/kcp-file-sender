@@ -59,6 +59,7 @@ const (
 	TypeError       Type = 0x10
 	TypeShutdown    Type = 0x11
 	TypeShutdownAck Type = 0x12
+	TypeJobRename   Type = 0x13
 )
 
 var typeNames = map[Type]string{
@@ -80,6 +81,7 @@ var typeNames = map[Type]string{
 	TypeError:       "ERROR",
 	TypeShutdown:    "SHUTDOWN",
 	TypeShutdownAck: "SHUTDOWN_ACK",
+	TypeJobRename:   "JOB_RENAME",
 }
 
 func (t Type) String() string {
@@ -209,15 +211,19 @@ type JobSubmitReq struct {
 
 // Job 是离线下载任务对外暴露的视图。
 type Job struct {
-	ID         string `json:"id"`
-	URL        string `json:"url"`
-	Name       string `json:"name"`
-	Rel        string `json:"rel"`
-	Status     string `json:"status"`
-	Done       int64  `json:"done"`
-	Total      int64  `json:"total"`
-	SHA256     string `json:"sha256,omitempty"`
-	Err        string `json:"err,omitempty"`
+	ID     string `json:"id"`
+	URL    string `json:"url"`
+	Name   string `json:"name"`
+	Rel    string `json:"rel"`
+	Status string `json:"status"`
+	Done   int64  `json:"done"`
+	Total  int64  `json:"total"`
+	SHA256 string `json:"sha256,omitempty"`
+	Err    string `json:"err,omitempty"`
+	// WantName 是用户指定的目标文件名；为空表示沿用推导出的名字。
+	WantName string `json:"want_name,omitempty"`
+	// RenameErr 非空表示改名失败，文件仍保留在 Name/Rel 指向的位置。
+	RenameErr  string `json:"rename_err,omitempty"`
 	CreatedAt  int64  `json:"created_at"`
 	StartedAt  int64  `json:"started_at"`
 	FinishedAt int64  `json:"finished_at"`
@@ -242,6 +248,11 @@ type JobListRes struct {
 type JobQueryReq struct {
 	ID    string `json:"id"`
 	Retry bool   `json:"retry"`
+}
+
+type JobRenameReq struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 type ShutdownAck struct {
@@ -270,6 +281,7 @@ const (
 	CodeJobLimit         = "job_limit"
 	CodeJobNotFound      = "job_not_found"
 	CodeURLBlocked       = "url_blocked"
+	CodeNameConflict     = "name_conflict"
 	CodeBusy             = "busy"
 	CodeInternal         = "internal"
 )

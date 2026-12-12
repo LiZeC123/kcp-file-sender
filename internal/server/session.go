@@ -120,6 +120,8 @@ func (s *Server) dispatch(sess *session, f frame) bool {
 		s.handleJobList(sess)
 	case protocol.TypeJobQuery:
 		s.handleJobQuery(sess, f.p)
+	case protocol.TypeJobRename:
+		s.handleJobRename(sess, f.p)
 	case protocol.TypeBye:
 		s.log.Infof("%s BYE", sess.tag())
 		return false
@@ -336,6 +338,23 @@ func (s *Server) handleJobQuery(sess *session, payload []byte) {
 	_ = sess.writeJSON(protocol.TypeJobRes, protocol.JobRes{Job: job})
 }
 
+// ---------------- 改名 ----------------
+
+func (s *Server) handleJobRename(sess *session, payload []byte) {
+	req, err := protocol.Decode[protocol.JobRenameReq](payload)
+	if err != nil {
+		sess.fail(protocol.CodeBadRequest, "JOB_RENAME 参数解析失败")
+		return
+	}
+	job, err := s.jobs.Rename(req.ID, req.Name)
+	if err != nil {
+		sess.fail(codeOf(err), err.Error())
+		s.log.Warnf("%s JOB_RENAME id=%s 失败: %v", sess.tag(), req.ID, err)
+		return
+	}
+	_ = sess.writeJSON(protocol.TypeJobRes, protocol.JobRes{Job: job})
+}
+
 // ---------------- shutdown ----------------
 
 func (s *Server) handleShutdown(sess *session) bool {
@@ -365,6 +384,10 @@ func codeOf(err error) string {
 		return protocol.CodeJobLimit
 	case errors.Is(err, offline.ErrJobNotFound):
 		return protocol.CodeJobNotFound
+	case errors.Is(err, offline.ErrNameConflict):
+		return protocol.CodeNameConflict
+	case errors.Is(err, offline.ErrInvalidName):
+		return protocol.CodeBadRequest
 	default:
 		return protocol.CodeInternal
 	}

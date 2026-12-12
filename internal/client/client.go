@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +20,9 @@ const (
 	readFrameTimeout = 2 * time.Minute
 	pollInterval     = 1 * time.Second
 	byeGrace         = 500 * time.Millisecond
+
+	namePollInterval = 250 * time.Millisecond
+	nameWaitTimeout  = 60 * time.Second
 )
 
 // 客户端当前所处的操作类型，决定 Ctrl-C 的行为。
@@ -31,6 +35,12 @@ const (
 // ErrInterrupted 表示当前操作被用户中断。
 var ErrInterrupted = errors.New("已中断")
 
+// Asker 用于向用户提问。REPL 用标准输入实现；为 nil 时跳过全部提问，
+// 采用默认行为（不改文件名、下载完成后自动传输）。
+type Asker interface {
+	Ask(prompt string) (string, error)
+}
+
 // Client 是一条到服务端的会话。
 type Client struct {
 	conn *kcp.UDPSession
@@ -40,7 +50,11 @@ type Client struct {
 	mode        atomic.Int32
 	interrupted atomic.Bool
 	closeOnce   sync.Once
+	asker       Asker
 }
+
+// SetAsker 设置交互式提问器。
+func (c *Client) SetAsker(a Asker) { c.asker = a }
 
 // Dial 建立连接并完成 HELLO 握手。
 func Dial(addr string, token []byte, outDir string) (*Client, error) {
@@ -223,14 +237,96 @@ func (c *Client) ShutdownServer() error {
 	return fmt.Errorf("意外的响应: %s", rt)
 }
 
-// Wget 提交一个离线下载并跟踪到本地落盘。
+// Wget 提交离线下载：等服务端推导出文件名后询问是否改名、是否自动传输，
+// 然后按用户的选择继续跟踪或直接回到提示符。
 func (c *Client) Wget(rawURL string) error {
 	job, err := c.submit(rawURL)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("  [%s] 已提交 %s\n", job.ID, rawURL)
-	return c.watch(job)
+
+	// 等待文件名推导。下载本身在服务端后台进行，这里只影响客户端的展示。
+	c.mode.Store(modeWatch)
+	job, err = c.awaitName(job)
+	c.mode.Store(modeIdle)
+	if err != nil {
+		return err
+	}
+
+	if c.asker != nil {
+		fmt.Printf("  服务端推导的文件名: %s\n", job.Name)
+		fmt.Println("  （下载已在服务端后台进行，回答期间不会中断）")
+
+		name, askErr := c.asker.Ask("  修改文件名（回车保持不变）: ")
+		if askErr == nil && name != "" {
+			updated, renameErr := c.renameJob(job.ID, name)
+			switch {
+			case renameErr != nil:
+				fmt.Printf("  改名失败: %v（文件保留为 %s）\n", renameErr, job.Name)
+			case updated.Status == protocol.JobDone:
+				job = updated
+				fmt.Printf("  已改名为: %s\n", updated.Name)
+			default:
+				job = updated
+				fmt.Printf("  已记录新文件名: %s（下载完成后生效）\n", updated.WantName)
+			}
+		}
+
+		answer, askErr := c.asker.Ask("  下载完成后自动传输到本地? [Y/n] ")
+		if askErr == nil && strings.EqualFold(answer, "n") {
+			return c.backgroundHint(job)
+		}
+	}
+
+	c.mode.Store(modeWatch)
+	defer c.mode.Store(modeIdle)
+	return c.follow(job)
+}
+
+// awaitName 轮询到服务端推导出文件名。超过 nameWaitTimeout 仍未拿到响应头就放弃，
+// 任务继续留在服务端后台。
+func (c *Client) awaitName(job protocol.Job) (protocol.Job, error) {
+	announced := false
+	deadline := time.Now().Add(nameWaitTimeout)
+	for {
+		if job.Name != "" || job.Status == protocol.JobDone || job.Status == protocol.JobFailed {
+			break
+		}
+		if !announced {
+			fmt.Println("  等待服务端解析文件名（下载在后台进行）...")
+			announced = true
+		}
+		if time.Now().After(deadline) {
+			return job, fmt.Errorf("服务端尚未拿到响应头（任务 %s 仍在后台进行，可用 wget %s 查看）", job.ID, job.ID)
+		}
+		if c.interrupted.Swap(false) {
+			fmt.Printf("  任务 %s 仍在服务端下载，用 wget %s 查看\n", job.ID, job.ID)
+			return job, ErrInterrupted
+		}
+		time.Sleep(namePollInterval)
+		cur, err := c.query(job.ID, false)
+		if err != nil {
+			return job, err
+		}
+		job = cur
+	}
+
+	if job.Status == protocol.JobFailed {
+		return job, fmt.Errorf("抓取失败: %s（任务 %s）", job.Err, job.ID)
+	}
+	return job, nil
+}
+
+// backgroundHint 用于用户选择「不自动传输」后回到提示符。
+func (c *Client) backgroundHint(job protocol.Job) error {
+	cur, err := c.query(job.ID, false)
+	if err == nil && cur.Status == protocol.JobDone {
+		fmt.Printf("  任务 %s 已完成，输入 wget %s 传输到本地\n", job.ID, job.ID)
+	} else {
+		fmt.Printf("  任务 %s 在服务端继续下载，输入 wget %s 查看进度或传输\n", job.ID, job.ID)
+	}
+	return nil
 }
 
 // WgetJob 继续/重试/重新传输一个已有任务。
@@ -239,38 +335,53 @@ func (c *Client) WgetJob(id string) error {
 	if err != nil {
 		return err
 	}
+	if job.RenameErr != "" {
+		fmt.Printf("  ! 改名失败: %s（文件保留为 %s）\n", job.RenameErr, job.Name)
+	}
 	if job.Status == protocol.JobDone {
-		fmt.Printf("  = 任务已完成，重新传输 %s\n", job.Rel)
+		fmt.Printf("  = 任务已完成，传输 %s\n", job.Rel)
 		return c.transferJob(job)
 	}
 	fmt.Printf("  [%s] %s\n", job.ID, statusText(job.Status))
-	return c.watch(job)
-}
 
-// watch 轮询任务进度，完成后自动传输。
-func (c *Client) watch(job protocol.Job) error {
 	c.mode.Store(modeWatch)
 	defer c.mode.Store(modeIdle)
+	return c.follow(job)
+}
 
+func (c *Client) renameJob(id, name string) (protocol.Job, error) {
+	var zero protocol.Job
+	rt, p, err := c.call(protocol.TypeJobRename, protocol.JobRenameReq{ID: id, Name: name})
+	if err != nil {
+		return zero, err
+	}
+	if rt != protocol.TypeJobRes {
+		return zero, fmt.Errorf("意外的响应: %s", rt)
+	}
+	res, err := protocol.Decode[protocol.JobRes](p)
+	if err != nil {
+		return zero, err
+	}
+	return res.Job, nil
+}
+
+// follow 轮询任务进度，完成后自动传输到本地，并阻塞到传输结束。
+func (c *Client) follow(job protocol.Job) error {
 	var prog *ui.Progress
 	var progTotal int64 = -2
+	var progName string
 
 	for {
-		time.Sleep(pollInterval)
-
-		if c.interrupted.Swap(false) {
-			fmt.Printf("  任务 %s 仍在服务端下载，重连后用 wget %s 查看\n", job.ID, job.ID)
-			return ErrInterrupted
-		}
-
 		cur, err := c.query(job.ID, false)
 		if err != nil {
 			return err
 		}
 
-		if cur.Name != "" && (prog == nil || progTotal != cur.Total) {
+		// 改名生效后名字会变，需要重建进度条以显示新名字。
+		if cur.Name != "" && (prog == nil || progTotal != cur.Total || progName != cur.Name) {
 			prog = ui.NewProgress(cur.Name, cur.Total)
 			progTotal = cur.Total
+			progName = cur.Name
 		}
 		if prog != nil {
 			prog.Update(cur.Done)
@@ -281,6 +392,9 @@ func (c *Client) watch(job protocol.Job) error {
 			if prog != nil {
 				prog.Finish(cur.Done)
 			}
+			if cur.RenameErr != "" {
+				fmt.Printf("  ! 改名失败: %s（文件保留为 %s）\n", cur.RenameErr, cur.Name)
+			}
 			fmt.Printf("  ✓ 抓取完成（%s），开始传输\n", ui.HumanSize(cur.Done))
 			return c.transferJob(cur)
 		case protocol.JobFailed:
@@ -289,6 +403,13 @@ func (c *Client) watch(job protocol.Job) error {
 			}
 			return fmt.Errorf("抓取失败: %s（任务 %s，可执行 wget %s 重试）", cur.Err, cur.ID, cur.ID)
 		}
+
+		if c.interrupted.Swap(false) {
+			fmt.Printf("  任务 %s 仍在服务端下载，用 wget %s 查看\n", job.ID, job.ID)
+			return ErrInterrupted
+		}
+
+		time.Sleep(pollInterval)
 		job = cur
 	}
 }

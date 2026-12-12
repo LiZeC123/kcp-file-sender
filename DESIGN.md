@@ -41,7 +41,7 @@
 
 ### 1.1 做
 
-1. 服务端常驻：Accept 循环、并发会话、连接限额、5 分钟读超时回收、SIGINT/SIGTERM 优雅退出。
+1. 服务端常驻：Accept 循环、并发会话、连接限额、15 分钟读超时回收、SIGINT/SIGTERM 优雅退出。
 2. token 准入：`scrypt` 派生密钥，AES-256-GCM 加密整条 UDP 流；错误 token 无法建立会话。
 3. 单根 jail 的服务端路径校验（拒绝 `..`、绝对路径、软链逃逸、非普通文件）。
 4. 帧协议：8 字节定长头，控制帧 JSON、数据帧裸字节，带版本号。
@@ -74,7 +74,7 @@
 | D1 | 抛弃旧版兼容，按新服务设计 |
 | D2 | 客户端落盘**保持扁平**（`filepath.Base`），这是特性不是缺陷 |
 | D3 | 校验集中在服务端，只做基本校验；不按「存在恶意客户端」设计 |
-| D4 | 不做保活；客户端按需启动、执行、退出；服务端等待指令的读超时 **5 分钟**；客户端退出前发 `BYE` |
+| D4 | 不做保活；客户端按需启动、执行、退出；服务端等待指令的读超时 **15 分钟**；客户端退出前发 `BYE` |
 | D5 | 下载串行，不做并行 |
 | D6 | 客户端命令只有 `ls` / `get` / `wget`（+ `help` / `quit`），无 `cd` / `find` |
 | D7 | 绝大多数参数写死为常量，只暴露 7 个命令行参数 |
@@ -175,6 +175,7 @@ kcp-file-sender/
 | 0x10 | `ERROR` | S→C | `{code, msg}` |
 | 0x11 | `SHUTDOWN` | C→S | `{}` |
 | 0x12 | `SHUTDOWN_ACK` | S→C | `{ok}` |
+| 0x13 | `JOB_RENAME` | C→S | `{id, name}` → `JOB_RES` |
 
 - **单连接单活跃操作**：`OPEN` 之后该连接只发 `DATA`/`DATA_END`，直到 `DATA_END`、`CANCEL` 或出错；`DATA` 帧因此不需要流 ID。
 - `JOB_SUBMIT` 与 `JOB_QUERY` 共用 `JOB_RES`。
@@ -292,16 +293,16 @@ AcceptKCP
   └─ 读第一帧（超时 10s）：必须是 HELLO，否则回 ERROR 关闭
      └─ 回 HELLO_ACK
         └─ 命令循环：
-             读帧（超时 5m）→ 分发 → 回结果
+             读帧（超时 15m）→ 分发 → 回结果
              ├─ 收到 BYE / EOF / 读超时 → 关闭
              └─ 传输中：写超时 2min/帧，超时即关闭
 ```
 
-- **5 分钟读超时**（常量 `cmdIdleTimeout`）只在「等待下一条指令」时生效，处理命令期间不计时。
+- **15 分钟读超时**（常量 `cmdIdleTimeout`）只在「等待下一条指令」时生效，处理命令期间不计时。
 - 为什么必须有这个超时：KCP **没有 FIN**，`Close()` 不发任何包；客户端 `kill -9`、断电、断网时服务端完全无感。没有超时，被杀的客户端会永久占住一个连接槽，`maxConn` 迟早被僵尸会话填满。
 - 这不是保活：不产生任何额外流量，只是「等指令」的读超时。
-- 正常退出由客户端在 `quit`/Ctrl-C 时发 `BYE`，服务端立即回收，不必等 5 分钟。
-- 副作用（需在 README 说明）：用户在提示符停留超过 5 分钟，连接会被回收，下一条命令报「连接已断开」。
+- 正常退出由客户端在 `quit`/Ctrl-C 时发 `BYE`，服务端立即回收，不必等 15 分钟。
+- 副作用（需在 README 说明）：用户在提示符停留超过 15 分钟，连接会被回收，下一条命令报「连接已断开」。
 
 ### 7.3 `ls`：每次直接 walk，不建索引
 
@@ -428,6 +429,8 @@ type Job struct {
     Total      int64     // -1 表示未知（chunked）
     SHA256     string    // done 后填充
     Err        string
+    WantName   string    // 用户指定的目标名；空表示沿用推导名
+    RenameErr  string    // 非空表示改名失败，文件保留在 Name/Rel
     CreatedAt  time.Time
     StartedAt  time.Time
     FinishedAt time.Time
@@ -513,6 +516,16 @@ queued ──► running ──► done
 
 不处理 Windows 保留名（D3：服务端部署在 Linux，且不存在恶意客户端）。
 
+### 9.7 重命名
+
+- **位置**：始终在任务自己的目录内，`_incoming/<id>/<want>`。不同任务互不影响，「名称已存在」只在同目录已有同名文件时发生（管理员手工放文件、大小写不敏感文件系统）。
+- **时机**：
+  - `running` / `queued`：只写 `want_name`，不碰 `name` / `rel`——`.kfs-part` 正在写，改路径会写坏；
+  - 落盘完成：在**设置 `status=done` 的同一把锁内**执行 `os.Rename`，避免「改名请求卡在 finalize 与 done 之间」丢更新；
+  - 已完成：立即 `os.Rename`。
+- **失败**：`rename_err` 记录原因，`status` 仍是 `done`，文件保留原名。不删文件、不置 failed。
+- **校验**：拒绝空、`/`、`\\`、`.`、`..`、NUL、控制字符、`.kfs-part` 后缀、>200 字节；直接报错，不做静默清洗（输入 `a/b` 却得到 `b` 是更糟的体验）。
+
 ---
 
 ## 10. 客户端
@@ -527,7 +540,7 @@ queued ──► running ──► done
 2. 成功：打印 `已连接 1.2.3.4:13080（协议 v1，RTT 273ms）`，进入 `kfs> `。
 3. 失败：打印 §5.3 的错误并退出（退出码 2）。
 
-连接断开（服务端关闭或 5 分钟空闲回收）：下一条命令报 `连接已断开（可能因空闲超时），请重新启动客户端`，随后退出。**不做自动重连**（D4）。
+连接断开（服务端关闭或 15 分钟空闲回收）：下一条命令报 `连接已断开（可能因空闲超时），请重新启动客户端`，随后退出。**不做自动重连**（D4）。
 
 ### 10.2 命令表
 
@@ -572,30 +585,56 @@ kfs> ls
 
 ### 10.5 `wget <url>` 交互
 
+提交后有两次提问，**都不阻塞服务端抓取**：抓取在服务端 worker goroutine 里进行，客户端的 `Ask` 只是卡住自己的轮询循环。
+
 ```
-kfs> wget https://example.com/x.iso
-  [a1b2c3] 已提交 https://example.com/x.iso
-  ↓ 抓取 x.iso  [=====>      ] 41.2%  3.10 GiB/7.40 GiB  4.20 MiB/s  ETA 17:12
-  ✓ 抓取完成（7.40 GiB，30m12s），开始传输
-  ↓ 传输 x.iso  [=>          ]  8.1%  612 MiB/7.40 GiB  1.18 MiB/s  ETA 01:38:44
-  ✓ 已保存 ./dl/x.iso（7.40 GiB，用时 1h43m，平均 1.18 MiB/s）
+kfs> wget https://example.com/api/download?id=42
+  [a1b2c3] 已提交 https://example.com/api/download?id=42
+  等待服务端解析文件名（下载在后台进行）...
+  服务端推导的文件名: download-42.bin
+  （下载已在服务端后台进行，回答期间不会中断）
+  修改文件名（回车保持不变）: 2024-年度报告.pdf
+  已记录新文件名: 2024-年度报告.pdf（下载完成后生效）
+  下载完成后自动传输到本地? [Y/n]
+  ↓ 抓取 2024-年度报告.pdf  [=====>      ] 41.2%  3.10 GiB/7.40 GiB  4.20 MiB/s
+  ✓ 抓取完成（7.40 GiB），开始传输
+  ↓ 传输 2024-年度报告.pdf  [=>          ]  8.1%  612 MiB/7.40 GiB  1.18 MiB/s
+  ✓ 已保存 ./dl/2024-年度报告.pdf（7.40 GiB）
 ```
 
-- 抓取阶段每 1s 发 `JOB_QUERY` 刷新进度；这既是进度也是链路探测，**不是保活**。
-- 客户端断开/退出不影响服务端任务（任务在独立 goroutine 里）。
-- 抓取阶段 Ctrl-C：只停止监听，打印 `任务 a1b2c3 仍在服务端下载，重连后用 wget 查看`，回到提示符。
-- 传输阶段 Ctrl-C：发 `CANCEL`，保留 `.part`，提示重跑 `get`/`wget <id>` 续传。
-- 传输前做与 `get` 相同的本地预检：本地已有同大小文件则跳过传输并说明服务端副本仍保留。
-- `Content-Length` 未知时进度条不显示百分比，只显示已下载量与速率。
+**第一问：改名**
+
+- 客户端以 250ms 间隔轮询 `JOB_QUERY`，直到 `name` 非空（服务端拿到响应头）。上限 60s（覆盖 30s 拨号超时）；超时则放弃提问，任务继续在后台跑。
+- 回车 = 不改名；非空字符串 = 改名。
+- 任务还在下载：服务端只把名字存进 `want_name`，**落盘后**再执行一次 `os.Rename`（见 §9.7），客户端提示「已记录…（下载完成后生效）」。
+- 任务已完成：服务端立即改名，客户端提示「已改名为」。
+- 输入非法（`/`、`\`、`.`、`..`、NUL、控制字符、`.kfs-part` 后缀、>200 字节）→ 服务端回 `bad_request`，客户端提示原因并继续。
+- 目标名已存在 → `name_conflict`，**原文件保留**；若发生在落盘阶段，错误记在 `rename_err`，传输前提示一次。
+
+**第二问：是否自动传输**
+
+- 默认 `Y`（回车即传输）。
+- `y`：一直阻塞到「服务端抓取完成 + 本地传输完成」，进度条与 `get` 一致。
+- `n`：立即回到提示符，任务留在服务端后台；`wget` 看列表，`wget <id>` 传输。
+- 选 `n` 时**即使任务已经完成也不传输**，只提示 `任务 <id> 已完成，输入 wget <id> 传输到本地`——严格尊重用户选择。
+
+**其他行为**
+
+- 抓取阶段每 1s 发 `JOB_QUERY`；等待文件名时用 250ms。
+- 客户端断开/退出不影响服务端任务。
+- 等待文件名阶段 Ctrl-C：停止等待，任务继续。
+- 传输阶段 Ctrl-C：发 `CANCEL`，保留 `.kfs-part`。
+- `Content-Length` 未知时进度条不显示百分比。
+- 非交互场景（stdin 是管道且已 EOF）→ 两次提问都得到空回答 → 不改名、自动传输。
 
 ### 10.6 `wget` 列表与续传
 
 ```
 kfs> wget
-ID      状态       进度                        名称             创建时间
-a1b2c3  done       7.40 GiB                     x.iso            2h 前
-d4e5f6  running    2.10 GiB/7.40 GiB  3.9 MiB/s y.iso            12m 前
-9f8e7d  failed     -                            z.iso            1h 前（连接超时）
+ID      状态     进度                         名称               创建    备注
+a1b2c3  done     7.40 GiB                     2024-年度报告.pdf   2h 前
+d4e5f6  running  2.10 GiB/7.40 GiB  3.9 MiB/s  y.iso              12m 前
+9f8e7d  failed   -                             z.iso              1h 前   改名失败
 ```
 
 ```
@@ -641,7 +680,7 @@ magic="KF", version=1, 帧头 8B, 数据块 64 KiB, 单帧上限 2 MiB
 
 // 服务端
 maxConn=64, maxConnPerIP=8, maxListEntries=5000, maxListBytes=512KiB,
-cmdIdleTimeout=5m, firstFrameTimeout=30s, helloAckTimeout=10s,
+cmdIdleTimeout=15m, firstFrameTimeout=30s, helloAckTimeout=10s,
 writeFrameTimeout=2m, readFrameTimeout=2m(客户端),
 shutdownTimeout=30s, shutdownGrace=1s
 
@@ -707,13 +746,15 @@ func (m *Manager) Shutdown()
 | 单元 | 帧编解码往返、超长帧、截断帧、非法 magic | `protocol_test.go` + `FuzzReadFrame` |
 | 单元 | 选择语法（沿用旧版全部用例） | `ui/selection_test.go` |
 | 单元 | 批次内同名检测 | `client/duplicate_test.go` |
+| 单元 | 改名：运行中登记后落盘生效、完成后立即生效、冲突保留原文件、非法名 | `offline/offline_test.go` |
 | 单元 | SSRF 网段表（v4/v6/映射/元数据）、URL 语法拒绝（ftp/file/userinfo）、重定向复检 | `offline/ssrf_test.go` |
 | 单元 | 文件名清洗（Content-Disposition、穿越、超长、冲突） | `offline/name_test.go` |
 | 单元 | 任务状态机：排队、去重、重试、取消、队列满 | `offline/manager_test.go` |
 | 集成 | 真实 UDP 回环：HELLO→ls→get→sha256→续传→空文件→BYE | `e2e_test.go` |
 | 集成 | 错误 token：客户端 3s 超时；服务端会话计数不变（内部计数断言） | `e2e_test.go` |
-| 集成 | 离线全链路：`httptest.Server` → 抓取 → 自动传输 → 摘要比对 | `e2e_offline_test.go` |
-| 集成 | 并发客户端、超 `maxConn` 拒绝、5 分钟读超时 | `e2e_test.go` |
+| 集成 | 离线全链路：`httptest.Server` → 抓取 → 自动传输 → 摘要比对 | `e2e_test.go` |
+| 集成 | `wget` 改名（立即 / 延迟）、选 n 进后台、再 `wget <id>` 传输 | `e2e_test.go` |
+| 集成 | 并发客户端、超 `maxConn` 拒绝、15 分钟读超时 | `e2e_test.go` |
 | 静态 | `go vet`、`gofmt -l`（限定目录）、`go test -race` | Makefile |
 
 `httptest.Server` 监听 127.0.0.1 会被 SSRF 判定拦截，测试通过包内字段 `allowPrivate=true` 放行，不引入命令行开关。
@@ -774,7 +815,7 @@ kfs> ls ../../etc          # 期望 forbidden_path
 ### P3 收尾
 
 - 信号处理、非 TTY 进度、`help` 文案。
-- README 重写（保留旧版「原理 / FEC 实测」章节，新增安全模型、部署、5 分钟空闲说明）。
+- README 重写（保留旧版「原理 / FEC 实测」章节，新增安全模型、部署、15 分钟空闲说明）。
 - 全量回归 + 与旧版吞吐对照，结果写进 README。
 - 验收：`make test race vet` 全绿；README 命令逐条可执行。
 
@@ -787,11 +828,13 @@ kfs> ls ../../etc          # 期望 forbidden_path
 ### 15.1 已知的用户可感变化
 
 1. **必须配 token**，否则服务端起不来。
-2. **5 分钟空闲会断连**：在提示符停留超过 5 分钟，下一条命令报连接已断开。需要重新启动客户端。（若要消除，可让客户端在发送命令前做一次静默重连，约 20 行，本轮不做。）
+2. **15 分钟空闲会断连**：在提示符停留超过 15 分钟，下一条命令报连接已断开。需要重新启动客户端。（若要消除，可让客户端在发送命令前做一次静默重连，约 20 行，本轮不做。）
 3. **续传语义收紧**：只认 `.kfs-part`，不再把「已存在但更小的同名文件」当断点。
 4. **跨目录同名文件无法跨批次检测**：批次内会被拒，但 A 批次下完 `S01/01.mkv`、B 批次下 `S02/01.mkv` 仍会落到同一个 `out/01.mkv`。这是「扁平落盘」特性的必然结果，README 中说明用不同 `-out` 规避。
 5. **`ls` 受服务端 `-minsize` 过滤**：`wget` 下来但小于阈值的文件不会出现在 `ls` 里，重新取用 `wget <id>`。
 6. **`ls` 单次上限** 5000 条 / 512 KiB，超大目录需要 `ls <子目录>` 逐层下钻。
+7. **`wget` 有两个交互提问**（改名、是否自动传输）。标准输入不是终端且已 EOF 时两者都取默认值（不改名、自动传输），适合脚本化调用。
+8. **改名冲突**：文件始终留在 `_incoming/<id>/` 内，只有同目录已有同名文件才会冲突；冲突时任务仍是 `done`，文件保留原名。
 
 ### 15.2 性能
 

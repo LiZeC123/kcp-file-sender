@@ -27,7 +27,7 @@ const (
 	maxListBytes   = 512 << 10
 
 	firstFrameTimeout = 30 * time.Second
-	cmdIdleTimeout    = 5 * time.Minute
+	cmdIdleTimeout    = 15 * time.Minute
 	writeFrameTimeout = 2 * time.Minute
 
 	shutdownTimeout = 30 * time.Second
