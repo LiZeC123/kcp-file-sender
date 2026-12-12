@@ -1,10 +1,71 @@
 # kcp-file-sender
 
-> 用 KCP 取代 TCP，在高丢包、高延迟的跨国链路上跑文件服务：常驻服务端 + SSH 式客户端，带 token 加密准入与离线下载。
+> **kcp-file-sender 是一个基于 KCP 的常驻文件服务：在高丢包、高延迟链路上用 token 加密准入，通过 SSH 式客户端列目录、断点下载，并支持服务端离线抓取 HTTP(S) 文件后回传本地。**
+
+## 快速开始
+
+### 1. 编译
+
+```bash
+make build        # 产物 ./kfs
+# 或者
+source scripts/env.sh && go build -o kfs .
+```
+
+### 2. 生成 token
+
+```bash
+openssl rand -base64 48 > ~/.kfs-token
+chmod 600 ~/.kfs-token
+```
+
+客户端和服务端必须使用**同一个** token 文件。
+
+### 3. 启动服务端
+
+```bash
+./kfs -path /data/files -minsize 60 -port 13080 -token-file ~/.kfs-token
+```
+
+启动后：
+
+```
+kcp-file-sender 服务端已启动 0.0.0.0:13080
+日志: /当前目录/kfs.log（每次启动清空）
+Ctrl-C 或客户端 shutdown 指令可关闭
+```
+
+### 4. 连接客户端
+
+```bash
+./kfs -server 1.2.3.4 -port 13080 -out ./dl -token-file ~/.kfs-token
+```
+
+连接成功后进入 `kfs>` 提示符。最小可用流程：
+
+```text
+kfs> ls
+kfs> get 1
+kfs> quit
+```
 
 ---
 
-## 为什么需要它
+## 核心能力
+
+| 能力 | 说明 |
+| --- | --- |
+| 加密准入 | token 派生 AES-256-GCM 密钥，没有 token 连 KCP 会话都建不起来 |
+| `ls` | 递归列目录，按最小大小过滤，带序号 |
+| `get` | 按序号下载，支持 `1-4`、`1-4 7`、`all` |
+| `wget` | 提交 HTTP(S) 链接，服务端后台抓取；可交付前改名、可选是否自动回传 |
+| `shutdown` | 远程关闭服务端，临时下线缩小攻击面 |
+| 断点续传 | 中断后重新执行同样的 `get` 即可续传 |
+| 完整性校验 | 从 0 开始的完整下载会做流式 SHA-256 校验 |
+
+---
+
+## 背景：为什么用 KCP
 
 一台海外服务器、一台本地机器，RTT 约 270ms、ICMP 丢包约 17%。用 `wget` 走 TCP 下载，速度只有 **10 KB/s**，一个 3.5 GB 的文件要 4 天。
 
@@ -37,63 +98,6 @@ KCP 内置 Reed-Solomon 前向纠错。同一路径对比 10/3 与关闭：
 | **FEC 关闭** | **1.20 MB/s** | **1.30×** |
 
 提升正好等于冗余比例，说明 parity 包本身也在大量丢失，没有减少重传，只是白烧带宽。因此本项目 FEC 固定关闭。
-
----
-
-## 它是什么
-
-**服务端常驻**，**客户端按需启动、执行指令、退出**，类似 SSH。
-
-| 能力 | 说明 |
-| --- | --- |
-| 加密准入 | token 派生 AES-256-GCM 密钥，没有 token 连 KCP 会话都建不起来 |
-| `ls` | 递归列目录，按最小大小过滤，带序号 |
-| `get` | 按序号下载，支持 `1-4`、`1-4 7`、`all` |
-| `wget` | 提交 HTTP(S) 链接，服务端后台抓取；可交付前改名、可选是否自动回传 |
-| `shutdown` | 远程关闭服务端，临时下线缩小攻击面 |
-| 断点续传 | 中断后重新执行同样的 `get` 即可续传 |
-| 完整性校验 | 从 0 开始的完整下载会做流式 SHA-256 校验 |
-
----
-
-## 快速开始
-
-### 编译
-
-```bash
-make build        # 产物 ./kfs
-# 或者
-source scripts/env.sh && go build -o kfs .
-```
-
-### 生成 token
-
-```bash
-openssl rand -base64 48 > ~/.kfs-token
-chmod 600 ~/.kfs-token
-```
-
-客户端和服务端必须使用**同一个** token 文件。
-
-### 服务端
-
-```bash
-./kfs -path /data/files -minsize 60 -port 13080 -token-file ~/.kfs-token
-```
-
-启动后：
-
-```
-kcp-file-sender 服务端已启动 0.0.0.0:13080
-日志: /当前目录/kfs.log（每次启动清空）
-Ctrl-C 或客户端 shutdown 指令可关闭
-```
-
-### 客户端
-
-```bash
-./kfs -server 1.2.3.4 -port 13080 -out ./dl -token-file ~/.kfs-token
-```
 
 ---
 
@@ -200,7 +204,7 @@ KCP 会话使用 kcp.NewAESGCMCrypt(key)   // AES-256-GCM
 `kcp-go` 的 `Listener` **先解密、再查会话**，AEAD 校验失败直接丢包，不会创建会话。因此：
 
 - 没有 token 的客户端无法完成握手，`ls`/`get`/`wget` 全部无从谈起。
-- 错误 token 的表现是**静默超时**（客户端 10 秒后提示检查 token/端口）。
+- 错误 token 的表现是**静默超时**（客户端约 3 秒后提示检查 token/端口）。
 - 爆破不可行：每次猜测都要过一遍 AES-GCM 校验，且不返回任何差异信号。
 
 ### 路径：单根 jail
@@ -233,24 +237,6 @@ KCP 会话使用 kcp.NewAESGCMCrypt(key)   // AES-256-GCM
 
 ---
 
-## 日志
-
-服务端把关键操作写入**当前工作目录的 `kfs.log`**，每次启动以 `O_TRUNC` 打开，即**完全清空重写**。
-
-```
-2026-12-12 17:30:24 [INFO ] 服务端启动 监听=0.0.0.0:13080 根目录=/data/files 最小文件=60MiB 协议=v1 版本=2.0.0
-2026-12-12 17:30:29 [INFO ] sid=8cfd6f 1.2.3.4:51841 HELLO 协议=v1 客户端=2.0.0
-2026-12-12 17:30:29 [INFO ] sid=8cfd6f 1.2.3.4:51841 LIST path="." files=2 dirs=1 total=2 truncated=false 耗时=0s
-2026-12-12 17:30:29 [INFO ] sid=8cfd6f 1.2.3.4:51841 GET sub/a.bin offset=0 size=3000000
-2026-12-12 17:30:29 [INFO ] sid=8cfd6f 1.2.3.4:51841 DONE sub/a.bin 本次=3000000 累计=3000000/3000000 耗时=15ms 速率=185.95MiB/s
-2026-12-12 17:30:29 [INFO ] sid=8cfd6f 1.2.3.4:51841 BYE
-```
-
-记录：启动/关闭、HELLO、LIST、GET 起止、传输取消/失败、JOB 提交/开始/完成/失败/重试、SHUTDOWN、断连原因、各类拒绝。
-不记录：逐帧进度、周期性速率快照——这些是旧版噪音的主要来源。
-
----
-
 ## 参数
 
 只有 7 个：
@@ -271,25 +257,49 @@ KCP 会话使用 kcp.NewAESGCMCrypt(key)   // AES-256-GCM
 
 ## 部署
 
-### systemd
+推荐用 [LiZeC123/lsm](https://github.com/LiZeC123/lsm) 来管理服务端。lsm 是跨平台的命令行后台服务管理工具：单文件二进制，零运行时依赖，用一个 YAML 文件登记服务，然后用 `lsm start` / `lsm stop` / `lsm ps` 启停和查看。它不常驻，执行完管理动作就退出，被管理的服务以脱离终端的后台进程继续运行。
 
-```ini
-[Unit]
-Description=kcp-file-sender
-After=network.target
+### 安装 lsm
 
-[Service]
-Type=simple
-WorkingDirectory=/var/lib/kcp-file-sender
-ExecStart=/usr/local/bin/kfs -path /data/files -minsize 60 -port 13080 -token-file /etc/kfs/token
-Restart=on-failure
-RestartSec=3
+从 [Releases](https://github.com/LiZeC123/lsm/releases) 下载对应平台的压缩包，解压后把 `lsm` 放进 `PATH`。也可以直接用 Go 安装（需要 Go 1.24+）：
 
-[Install]
-WantedBy=multi-user.target
+```bash
+go install github.com/LiZeC123/lsm@latest
 ```
 
-`WorkingDirectory` 决定 `kfs.log` 的位置。
+### 登记 kcp-file-sender
+
+用 `lsm add` 交互式登记，只需输入完整命令和工作目录：
+
+```bash
+lsm add kfs
+Command: /usr/local/bin/kfs -path /data/files -minsize 60 -port 13080 -token-file /etc/kfs/token
+Working directory: /var/lib/kcp-file-sender
+```
+
+**工作目录很重要**：kcp-file-sender 把 `kfs.log` 写在当前工作目录，所以 `Working directory` 决定了日志位置。上例中日志落在 `/var/lib/kcp-file-sender/kfs.log`。
+
+登记后可以查看配置确认：
+
+```bash
+lsm ls
+```
+
+### 启动、停止、查看状态
+
+```bash
+lsm start kfs      # 启动
+lsm ps             # 查看运行状态、PID、运行时长
+lsm stop kfs       # 停止
+lsm restart kfs    # 重启；未运行则直接启动
+```
+
+lsm 的 `ps` 只显示配置中登记的服务；`lsm ls` 显示全部已配置服务。前台调试可以用 `lsm run kfs`，输出直接显示在当前终端。
+
+### 停止语义与优雅退出
+
+lsm 在 Unix 上停止服务时先发 `SIGTERM`，最多等 10 秒，超时后升级为 `SIGKILL`。kcp-file-sender 收到 `SIGTERM` 会走优雅退出：关闭 listener、取消离线任务、关闭活跃会话，最多等待内部 `shutdownTimeout`（30 秒）。正常情况清理很快，10 秒窗口够用；如果预期有大量离线任务或会话需要更长时间清理，直接 `kill -TERM <pid>` 并给足时间，或接受被强杀——已完成的 `.kfs-part` 不受影响，未完成的需人工清理。
+
 
 ### 公网可达性
 
@@ -348,26 +358,3 @@ stream {
 - 应用层不做保活；空闲 15 分钟服务端回收连接。
 - 静态密钥、无前向保密、无审计。
 
----
-
-## 开发
-
-```bash
-make deps      # 拉依赖（缓存在项目内 .cache/）
-make build     # 编译
-make test      # 全部测试
-make race      # -race
-make vet       # go vet
-make e2e       # 端到端测试（-run TestE2E -v）
-make fmt       # gofmt
-```
-
-设计文档见 [DESIGN.md](DESIGN.md)。
-
-沙箱环境（`workspace-write`）下的缓存重定向见 `scripts/env.sh` 与 `../SANDBOX.md`。
-
----
-
-## 与旧版的关系
-
-这是一次重写：**协议与命令行行为都与旧版不兼容**，旧客户端无法连接新服务端。旧版是「一次性传输、无认证、明文 UDP」，新版是「常驻、加密准入、带离线下载」。保留的是：KCP 参数与实测结论、扁平落盘、断点续传、进度条风格。
